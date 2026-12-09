@@ -6,7 +6,7 @@ Recall scores retrieval only. The judge never calls a model. The window it score
 
 - Version: `1.0.0b5`, a beta. Recall stays in beta until it has been adequately used or peer reviewed.
 - Spec: `recall/1.0`, in [docs/spec.md](https://github.com/Antaris-Analytics-LLC/Parsica-Recall/blob/main/docs/spec.md). Where the spec and the code disagree, the spec wins.
-- Current question set: `v11`, interim, over a public synthetic pool of 10,000 records. Interim means the set fails one of its own release gates, `GATE_CATEGORY_MINIMUMS`: a category needs 25 questions to be reported alone, and three hold fewer (knowledge_update 11, correction_handling 7, recency_preference 15). v11 is frozen, so the fix is the next question set, over a larger pool with more planted changes. The schema has 13 categories.
+- Current question set: `v11`, interim, over a public synthetic pool of 10,000 records. Interim means the set fails one of its own release gates, `GATE_CATEGORY_MINIMUMS`: a category needs 25 questions to be reported alone, and three hold fewer (knowledge_update 11, correction_handling 7, recency_preference 15). v11 is frozen, so the fix is the next question set, `v12`, over a larger pool with more planted changes. The schema has 13 categories.
 - License: MIT.
 
 ## Why it exists
@@ -283,7 +283,7 @@ Chance at k = 15 is 0.14%. The oracle is 100 from k = 5 on, the check that the s
 | paraphrase_recall | 75 | 27.2% | 2 | 76.0 |
 | vocabulary_gap | 75 | 18.0% | 1 | 46.67 |
 
-Where a question repeats its record's words, keyword search finds the record, and the set has little left to tell a system that matches meaning from one that matches words. cross_session is the exception: its questions share as many words as any, and it stays hard because every one of its gold records has to be in the window. The numbers are in `data/v11/lint_report.json` under `overlap`. They are measured and nothing is gated on them: v11 is frozen, and no question is dropped or reworded. A limit on overlap, and prompts that word a question the way its owner would instead of the way the record did, belong to the next question set.
+Where a question repeats its record's words, keyword search finds the record, and the set has little left to tell a system that matches meaning from one that matches words. cross_session is the exception: its questions share as many words as any, and it stays hard because every one of its gold records has to be in the window. The numbers are in `data/v11/lint_report.json` under `overlap`. They are measured and nothing is gated on them: v11 is frozen, and no question is dropped or reworded. A limit on overlap, and prompts that word a question the way its owner would instead of the way the record did, belong to `v12`, the next question set.
 
 ### The sealed half
 
@@ -323,7 +323,7 @@ Two commands keep a frozen set's reports in step with the harness without touchi
 
 - **Standard tracks** (1k, 10k, 30k, 50k). The pool's first 10,000 records are here; a larger pool and the runner's track mode come later. Until then every result prints `standard=no`.
 - **Sealed scoring.** The sealed half exists and is committed to by hash. Nobody is scoring against it yet.
-- **A limit on word overlap.** The lint measures how much of a question's wording is in its gold records and gates nothing on it. A gate, and questions written under it, come with the next question set.
+- **A limit on word overlap.** The lint measures how much of a question's wording is in its gold records and gates nothing on it. A gate, and questions written under it, come with `v12`, the next question set.
 - **Fullstack mode**, where an answer model reads the window. It is on the roadmap, and spec section 11 fixes its rules. When it is built it will also record what the answer model spends: its input and output tokens.
 - **Token efficiency.** The size of what a system returns for each question, counted in tokens with no model, so it stays deterministic. It is on the beta roadmap. Whether it is scored or only reported, and which tokenizer counts, are not decided.
 - **Other providers for the pool generator.** The question builder runs on Anthropic, OpenAI, Google or an endpoint of your own; `generate-pool` runs on Anthropic only.
@@ -343,6 +343,10 @@ Two commands keep a frozen set's reports in step with the harness without touchi
 - `docs/live_http_adapter.md`: a read-only HTTP adapter for live mode
 - `tests/`: `python -m unittest discover -s tests`
 - `tools/check_dist.py` and `tools/dist_files.txt`: the check a built package has to pass before it is uploaded, against a list of every file it may hold
+
+## Thanks
+
+- [adamdotenv](https://x.com/adamdotenv), for the feedback on v11 that 1.0.0b5 answers: `hard@k` on the result line, the check of every committed result line, the word overlap measurement, and the reason for interim written beside the word.
 
 ## License and contact
 
