@@ -783,8 +783,8 @@
   },
   "lint": {
     "report": "lint_report.json",
-    "sha256": "c71b0b03ca08964e0965e450c1d1481286a42415e6b4c8a087189c33a6d0be2b",
-    "spec_version": "v10-lint-spec-3",
+    "sha256": "ac93eaabd1217494014ccc037e2225081894d5c9f8a6145f81ad61a0260d604a",
+    "spec_version": "v10-lint-spec-4",
     "items_with_errors": 0,
     "gates_passed": false,
     "failed_gates": [

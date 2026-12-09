@@ -195,7 +195,7 @@ What happens in the run:
 | `questions.json` | The questions, each with its answer, its `gold_ids` and the hashes of its gold records |
 | `corpus.jsonl` | A byte copy of your export, so the set is self-contained |
 | `manifest.json` | The model, the prompt hashes, the seed, the counts, the cost, and every gate's result |
-| `lint_report.json` | The lint of the frozen set |
+| `lint_report.json` | The lint of the frozen set, and how much of each question's wording is already in its gold records |
 | `reference.json` | The oracle and BM25 result lines on this set |
 | `generation/` | The prompts used, every record shown to the model, every call and reply, and every item with its fate |
 

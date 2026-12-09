@@ -251,9 +251,9 @@ The manifest gives per category the target and, in order: units shown, candidate
 | --- | --- |
 | `questions.json` | The frozen question set. |
 | `corpus.jsonl` | A byte copy of `--corpus`, so the set is self-contained and its hash in the manifest is the hash of the corpus it was linted against. |
-| `lint_report.json` | The lint of the frozen set. |
+| `lint_report.json` | The lint of the frozen set, with the word overlap between each question and its gold records (spec section 9). |
 | `manifest.json` | Below. |
-| `reference.json` | The oracle and BM25 runs. |
+| `reference.json` | The oracle and BM25 runs (section 10). |
 | `generation/prompts/` | The prompt files used, as hashed and sent, with LF line endings. |
 | `generation/sample.json` | Every unit shown to the model, per category, in order, and the units each retry showed again. |
 | `generation/calls.jsonl` | Every model call, retries included. |
@@ -289,7 +289,9 @@ The generation record (`sample.json`, `calls.jsonl`, `candidates.jsonl`, `run.js
 
 ## 10. Reference runs and the oracle check
 
-With the manifest written, the oracle and the reference BM25 adapter run through `run_benchmark` in file mode with `--verify` (and `--store-ids` when set), the oracle reading the new `questions.json`. `reference.json` holds each run's result line, verification, `records_hash`, and gold, skill and chance at every k.
+With the manifest written, the oracle and the reference BM25 adapter run through `run_benchmark` in file mode with `--verify` (and `--store-ids` when set), the oracle reading the new `questions.json`. `reference.json` holds each run's result line, verification, `records_hash`, gold, skill and chance at every k, the hard set (how many of the set's questions it holds, and gold on them at every k; spec section 6), and gold per category and per difficulty.
+
+The reference runs are kept on the harness the set ships with. `parsica-recall reference <folder>` runs both again on a frozen set and rewrites its `reference.json`, the same bytes the builder would write, and changes nothing else in the folder. A release that changes the one-line result runs it on each shipped set, so the lines a set ships with are lines the shipped harness writes; the scores stay as they were unless the scorer changed. A set the oracle no longer scores 100 on is refused, and its `reference.json` is left alone. `parsica-recall reference --check <folder>` makes the same runs and writes nothing: it compares what they give with the `reference.json` that is there, field by field, and exits 1 when anything differs. That is how a reader checks a set's calibration numbers, and it is the check continuous integration runs on the public set.
 
 A split set runs both on each half, and each half's folder gets its own `reference.json`; the run exits 1 when the oracle misses in either.
 

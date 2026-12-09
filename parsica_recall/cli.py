@@ -31,6 +31,9 @@ COMMANDS = {
     "lint": ("lint_validator", "main", "lint a question set against its pool and run the gates", False),
     "relint": ("relint_set", "main", "re-lint a frozen set in place (the release step that makes a set current)",
                False),
+    "reference": ("relint_set", "main_reference",
+                  "run the oracle and plain BM25 on a frozen set again and rewrite its reference.json, or check it "
+                  "with --check", True),
     "generate-pool": ("generate_pool", "main", "write a synthetic agent-memory pool", True),
     "show-pool": ("show_pool", "main", "print a pool for reading", False),
     "export-planted-pairs": ("export_planted_pairs", "main", "write a pool's planted changes as pairs of record ids",

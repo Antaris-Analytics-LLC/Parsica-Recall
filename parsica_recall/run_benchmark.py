@@ -195,6 +195,7 @@ def reference_floor(pool: "Pool", questions: List[Dict[str, Any]], band: Dict[st
     adapter = BM25Adapter()
     workspace = tempfile.mkdtemp(prefix="parsica_recall_floor_")
     ranks: List[Optional[int]] = []
+    hard: List[Optional[int]] = []
     try:
         adapter.setup(workspace, "file")
         for rec in pool.records:
@@ -204,13 +205,17 @@ def reference_floor(pool: "Pool", questions: List[Dict[str, Any]], band: Dict[st
             if scoring_rule(q) == "abstention":
                 continue
             entries, _ = build_window(adapter.search(q["question"], band["window"]), band["window"])
-            ranks.append(gold_ranks(q, entries)["headline_rank"])
+            rank = gold_ranks(q, entries)["headline_rank"]
+            ranks.append(rank)
+            if q.get("category") in rc.HARD_CATEGORIES:
+                hard.append(rank)
     finally:
         try:
             adapter.teardown()
         finally:
             shutil.rmtree(workspace, ignore_errors=True)
-    return {"adapter": f"bm25@{REFERENCE_VERSION}", "gold": _gold_at(ranks, band["k_set"]), "n": len(ranks)}
+    return {"adapter": f"bm25@{REFERENCE_VERSION}", "gold": _gold_at(ranks, band["k_set"]), "n": len(ranks),
+            "hard": _gold_at(hard, band["k_set"]), "hard_n": len(hard)}
 
 
 def reference_json_floor(questions_path: str, qset: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -225,7 +230,7 @@ def reference_json_floor(questions_path: str, qset: Dict[str, Any]) -> Optional[
             run = ((json.load(f).get("runs") or {}).get("bm25")) or {}
     except (OSError, ValueError, AttributeError):
         return None
-    fields = dict(part.split("=", 1) for part in str(run.get("result_line") or "").split() if "=" in part)
+    fields = rc.result_line_fields(run.get("result_line") or "")
     if fields.get("qset") != f"{qset['version']}@{qset['sha256'][:8]}" or not fields.get("k"):
         return None
     gold = (run.get("gold") or {}).get(fields["k"])
@@ -835,6 +840,14 @@ def aggregate(run: Dict[str, Any], pool: Pool, band: Dict[str, Any]) -> Dict[str
                            if gold_curve is not None and hk is not None else None),
     })
 
+    # The hard set (spec section 6): the gold tier over the three categories that give a
+    # lexical ranker the least to go on, by the headline's own rule and its chance model.
+    hard_rows = [r for r in answerable if r["category"] in rc.HARD_CATEGORIES]
+    hard = tier_table([r["headline_rank"] for r in hard_rows], gold_chance_curve(hard_rows, pool.N, k_max=window),
+                      k_set, window)
+    headline["hard"] = {"categories": list(rc.HARD_CATEGORIES), "n": hard["n"], "recall": hard["recall"],
+                        "chance": hard["chance"], "skill": hard["skill"]}
+
     all_k = list(range(1, window + 1))
     curves = {
         "gold": tier_table([r["headline_rank"] for r in answerable], gold_curve, all_k, window),
@@ -970,7 +983,8 @@ def result_line(agg: Dict[str, Any], manifest: Dict[str, Any], verified: str, st
     """The one-line result (spec section 6). With the pool size unknown (live mode
     without list_ids()) there is no band, headline k, chance or ceiling, so the line
     carries gold at every k instead, says N=unknown and pool=unknown, and is not a
-    standard result."""
+    standard result. rc.check_result_line reads a line back against the same section,
+    and the tests hold every line this function writes to it."""
     h = agg["headline"]
     k, w = h["k"], h["window"]
     n = agg["pool"]["N"]
@@ -981,7 +995,9 @@ def result_line(agg: Dict[str, Any], manifest: Dict[str, Any], verified: str, st
     parts += [f"window={w}", f"qset={manifest['qset']['version']}@{manifest['qset']['sha256'][:8]}",
               f"writer={manifest['qset'].get('writer') or 'unknown'}"]
     if k is not None:
-        parts += [f"gold@{k}={h['recall'][str(k)]}", f"skill@{k}={h['skill'][str(k)]}"]
+        hard = h["hard"]["recall"][str(k)]   # None when the set has no question in the hard categories
+        parts += [f"gold@{k}={h['recall'][str(k)]}", f"skill@{k}={h['skill'][str(k)]}",
+                  f"hard@{k}={'n/a' if hard is None else hard}"]
         for kk in h["k_set"]:
             if kk != k and h["valid"][str(kk)]:
                 parts.append(f"gold@{kk}={h['recall'][str(kk)]}")
@@ -1085,6 +1101,16 @@ def print_report(agg: Dict[str, Any], manifest: Dict[str, Any], verification: Di
     if ref_floor:
         print(f"  The set's reference.json gives plain BM25 gold@{ref_floor['k']}={ref_floor['gold']} "
               f"on the N={ref_floor['N']} pool the set was built from.")
+    hard = h["hard"]
+    if not hard["n"]:
+        print(f"  Hard set: none of these questions is in {', '.join(hard['categories'])}.")
+    else:
+        text = (f"  Hard set: gold@{fk} {_cell(hard['recall'].get(str(fk)))}% on the {hard['n']} questions of "
+                f"{', '.join(hard['categories'])}")
+        if floor:
+            text += (f"; plain BM25 {_cell(floor['hard'].get(str(fk)))}% "
+                     f"({_signed(hard['lift'].get(str(fk)))})")
+        print(text + ".")
     if h["version_items"]:
         print(f"    {h['version_note']}")
     if h["ceiling"]["0.05"] is None:
@@ -1525,6 +1551,12 @@ def run_benchmark(
                            for ks in spread}
         mean_h["mrr"] = round((h0["mrr"] + h1["mrr"]) / 2, 4) if both(h0["mrr"], h1["mrr"]) else None
         mean_h["spread"] = {ks: v["spread"] for ks, v in spread.items()}
+        d0, d1 = h0["hard"], h1["hard"]
+        hard_mean = {ks: round((d0["recall"][ks] + d1["recall"][ks]) / 2, 2)
+                     if both(d0["recall"][ks], d1["recall"][ks]) else None for ks in d0["recall"]}
+        mean_h["hard"] = dict(d0, recall=hard_mean, skill={
+            ks: (None if d0["chance"][ks] is None or hard_mean[ks] is None else
+                 round(100.0 * rc.skill(hard_mean[ks] / 100.0, d0["chance"][ks] / 100.0), 2)) for ks in hard_mean})
         agg = dict(agg, headline=mean_h)
 
     if verification["status"] == "unstable":
@@ -1642,6 +1674,10 @@ def run_benchmark(
         h = dict(agg["headline"])
         h["lift"] = {k: None if h["recall"].get(k) is None or v is None else round(h["recall"][k] - v, 2)
                      for k, v in floor["gold"].items()}
+        hard = dict(h["hard"])
+        hard["lift"] = {k: None if hard["recall"].get(k) is None or v is None else round(hard["recall"][k] - v, 2)
+                        for k, v in floor["hard"].items()}
+        h["hard"] = hard
         agg = dict(agg, headline=h)
     agg = dict(agg, extra_passes=extra, notes=result_notes, floor=floor)
     line = result_line(agg, manifest, verification["status"], standard["eligible"])

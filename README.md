@@ -4,9 +4,9 @@ A deterministic benchmark for the memory of AI agents. It asks one question: whe
 
 Recall scores retrieval only. The judge never calls a model. The window it scores is set by the size of the store, not by the system being tested. Every number can be re-derived from the per-question records a run writes.
 
-- Version: `1.0.0b4`, a beta. Recall stays in beta until it has been adequately used or peer reviewed.
+- Version: `1.0.0b5`, a beta. Recall stays in beta until it has been adequately used or peer reviewed.
 - Spec: `recall/1.0`, in [docs/spec.md](https://github.com/Antaris-Analytics-LLC/Parsica-Recall/blob/main/docs/spec.md). Where the spec and the code disagree, the spec wins.
-- Current question set: `v11`, interim, over a public synthetic pool of 10,000 records. The schema has 13 categories.
+- Current question set: `v11`, interim, over a public synthetic pool of 10,000 records. Interim means the set fails one of its own release gates, `GATE_CATEGORY_MINIMUMS`: a category needs 25 questions to be reported alone, and three hold fewer (knowledge_update 11, correction_handling 7, recency_preference 15). v11 is frozen, so the fix is the next question set, `v12`, over a larger pool with more planted changes. The schema has 13 categories.
 - License: MIT.
 
 ## Why it exists
@@ -38,10 +38,10 @@ From a clone, with nothing installed, `python -m parsica_recall run --adapter bm
 A run prints a report and writes `results/<qset>_<adapter>.json` in the folder you ran it from, plus two CSVs beside it: the recall curve, and the per-category and per-difficulty breakdowns. The last line of the report is the one-line result:
 
 ```
-recall/1.0 track=none band=L N=10000 k=15 window=20 qset=v11@2e5b2c03 writer=anthropic/claude-opus-5-5 gold@15=87.58 skill@15=87.56 gold@1=59.66 gold@5=82.36 gold@10=85.89 gold@20=88.5 mrr@20=0.69 version=48.48 chance@15=0.1449 floor@15=87.58 ceiling5=516 adapter=bm25@1.0 verified=yes standard=no
+recall/1.0 track=none band=L N=10000 k=15 window=20 qset=v11@2e5b2c03 writer=anthropic/claude-opus-5-5 gold@15=87.58 skill@15=87.56 hard@15=65.38 gold@1=59.66 gold@5=82.36 gold@10=85.89 gold@20=88.5 mrr@20=0.69 version=48.48 chance@15=0.1449 floor@15=87.58 ceiling5=516 adapter=bm25@1.0 verified=yes standard=no
 ```
 
-`writer=` names the model that wrote the question set, and `floor@15=` is plain BM25 on the same pool and the same questions, run by the harness in the same invocation (for plain BM25 itself it equals the score).
+`writer=` names the model that wrote the question set, and `floor@15=` is plain BM25 on the same pool and the same questions, run by the harness in the same invocation (for plain BM25 itself it equals the score). `hard@15=` is the same gold tier counted only on the questions of paraphrase_recall, cross_session and vocabulary_gap, the three categories where matching a question's words is not enough: 208 of v11's 652 answerable questions. On v11 it is where the line leaves room above plain BM25: 65.38, against 87.58 on the whole set.
 
 `parsica-recall` with no arguments lists every command, and `parsica-recall <command> --help` prints its options.
 
@@ -137,6 +137,8 @@ Three things to know before you run it:
 
 **Gold tier (the headline).** Every question lists `gold_ids`, the records that count as a correct retrieval. A question scores at k when a gold record sits in the top k of the window. Questions whose answer lives in several records list them all.
 
+**The hard set.** `hard@k` is the gold tier at the headline k over three categories, fixed by name: paraphrase_recall and vocabulary_gap, whose questions are worded away from their records, and cross_session, which scores only when every one of a question's gold records is in the window. It prints on the result line right after `skill@k`, and the results file holds it at every k with its chance, its skill and plain BM25 on the same questions. The categories are never picked from a system's scores. A set with no question in them prints `hard@k=n/a`.
+
 **What the id match does not see.** It credits a system only when it returns the record it was given, or that record's id. A store that rewrites, merges or summarizes its memories and cannot carry the id through is scored as if it lost the record, even when what it returned holds the answer. The two string tiers are where that shows: on v11 the same plain BM25 run scores 87.58 by id, 73.77 by phrase and 92.33 by token overlap at k = 15. The rule is deterministic. It is not neutral toward how a system stores its memories.
 
 **Version tier.** For a question about a fact that changed, `must_rank_first` names the current record. The version tier asks whether the first gold record in the window is a current one. It counts an item only when every one of its gold records carries a `ts`, because without one nothing in the pool tells any system which record is current. The harness never invents a timestamp.
@@ -166,6 +168,8 @@ Three things to know before you run it:
 Every results file carries a manifest: the harness version, its git commit and the SHA-256 of its own source files, the SHA-256 of the question file and the corpus, the adapter and its `version()`, the runtime, the band and window, and a hash of the per-question records with timing removed. `--verify` runs the whole benchmark twice in one invocation and compares those hashes. Equal means `verified=yes`. Unequal means `verified=unstable`, with the differing questions listed and the headline reported as a mean with its spread.
 
 A result is a standard result only on a standard track, with a question set whose gates all pass, verified, with both extra passes run. The standard tracks are not built yet, so every result today prints `standard=no`, with the reasons.
+
+**Checking a line.** `recall_common.check_result_line` reads a one-line result against spec section 6 and returns every way it falls short: a missing field, a field out of order, a band, k or window that does not follow from N, a value of the wrong form. The tests hold every result line in this repository to it: the ones in this README, in the docs and in each set's `reference.json`. They also check each `reference.json` line against its own record and its set's manifest. On every change, continuous integration runs the oracle and plain BM25 again and fails unless the lines and scores they give are the ones in that file. `parsica-recall reference --check data/v11` is the same check on your own machine. The check reads the form of a line. Whether its numbers are true is what a run shows.
 
 ### Comparing two results
 
@@ -220,8 +224,8 @@ v11 is the first set written by the generation protocol (spec section 9) on the 
 | `corpus.jsonl` | A byte copy of pool v1's 10,000 records, the pool the set was linted against |
 | `questions.json` | 727 questions (652 answerable, 75 abstention) with `gold_ids`, `must_rank_first` and `gold_hashes` |
 | `manifest.json` | File hashes, counts, the model's token counts and cost, the sampler and generation record, the lint result, the status, and the SHA-256 of the sealed half's `questions.json` |
-| `lint_report.json` | The full lint report |
-| `reference.json` | The oracle and BM25 result lines |
+| `lint_report.json` | The full lint report, with the word-overlap measurement for the set, each category and each question |
+| `reference.json` | The oracle and BM25 result lines, each with its scores at every k, on the hard set and per category |
 | `generation/prompts/` | The prompt files as sent, one per category |
 
 How it was built, on October 22, 2026: targets of 150 per category, `claude-opus-5-5` as the writer, 2,431 calls, $38.02 by the call log. The lint found 0 items with an error, and the oracle scores 100.
@@ -253,14 +257,33 @@ Questions per category in the public half. The sealed half holds the other half 
 
 Two reference adapters on the public half (N = 10,000, band L, window 20, headline k = 15), each run twice with identical records. They are calibration, not a leaderboard: they show where the floor and the ceiling sit.
 
-| Adapter | gold@1 | gold@5 | gold@10 | gold@15 | skill@15 | MRR@20 | version |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| bm25 | 59.66 | 82.36 | 85.89 | 87.58 | 87.56 | 0.690 | 48.48 |
-| oracle | 91.10 | 100.0 | 100.0 | 100.0 | 100.0 | 0.956 | 100.0 |
+| Adapter | gold@1 | gold@5 | gold@10 | gold@15 | skill@15 | hard@15 | MRR@20 | version |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| bm25 | 59.66 | 82.36 | 85.89 | 87.58 | 87.56 | 65.38 | 0.690 | 48.48 |
+| oracle | 91.10 | 100.0 | 100.0 | 100.0 | 100.0 | 100.0 | 0.956 | 100.0 |
 
-Chance at k = 15 is 0.14%. The oracle is 100 from k = 5 on, the check that the set and the scorer agree; its gold@1 is under 100 because an item with more than one gold record cannot be complete at k = 1. Plain BM25 at 87.58 gold@15 is the floor a system has to clear to be interesting on this set.
+Chance at k = 15 is 0.14%. The oracle is 100 from k = 5 on, the check that the set and the scorer agree; its gold@1 is under 100 because an item with more than one gold record cannot be complete at k = 1. Plain BM25 at 87.58 gold@15 is the floor a system has to clear to be interesting on this set. Both lines are in `data/v11/reference.json`, and `parsica-recall reference --check data/v11` runs the two adapters again and compares what they give with that file.
 
-**How much room the floor leaves.** Plain BM25 scores 97 to 100 at k = 15 in seven of the twelve answerable categories. Of the 81 questions it misses there, 72 are in vocabulary_gap (46.7), paraphrase_recall (76.0) and cross_session (75.9). At k = 1 there is more room: 59.66 against a ceiling of 91.10. At the headline k most of this set cannot tell a strong system from plain BM25, so read the per-category table and gold@1 beside the headline.
+**How much room the floor leaves.** Plain BM25 scores 97 to 100 at k = 15 in seven of the twelve answerable categories. Of the 81 questions it misses there, 72 are in vocabulary_gap (46.7), paraphrase_recall (76.0) and cross_session (75.9). Those three are the hard set: plain BM25 scores 65.38 on their 208 questions and 97.97 on the other 444. At k = 1 there is more room: 59.66 against a ceiling of 91.10. At the headline k most of this set cannot tell a strong system from plain BM25, so read `hard@15`, the per-category table and gold@1 beside the headline.
+
+**Why the floor is that high.** Most of v11's questions repeat the words of the records that answer them. The lint measures it: for each answerable question, the share of its distinct words, stopwords left out, that also appear in its gold records. On v11 the mean share is 52%, and 340 of the 652 answerable questions have more than half of their words in their gold. By category, beside plain BM25:
+
+| Category | Questions | Mean share of a question's words found in its gold | Questions over half | BM25 gold@15 |
+| --- | --- | --- | --- | --- |
+| correction_handling | 7 | 78.3% | 6 | 100.0 |
+| knowledge_update | 11 | 73.8% | 11 | 100.0 |
+| temporal_awareness | 60 | 71.3% | 52 | 100.0 |
+| cross_session | 58 | 71.2% | 50 | 75.86 |
+| entity_attribution | 75 | 66.3% | 59 | 100.0 |
+| long_horizon | 75 | 58.5% | 45 | 97.33 |
+| direct_recall_agent | 75 | 58.2% | 53 | 94.67 |
+| direct_recall_user | 75 | 55.4% | 41 | 98.67 |
+| implicit_preference | 51 | 44.4% | 16 | 100.0 |
+| recency_preference | 15 | 41.9% | 4 | 86.67 |
+| paraphrase_recall | 75 | 27.2% | 2 | 76.0 |
+| vocabulary_gap | 75 | 18.0% | 1 | 46.67 |
+
+Where a question repeats its record's words, keyword search finds the record, and the set has little left to tell a system that matches meaning from one that matches words. cross_session is the exception: its questions share as many words as any, and it stays hard because every one of its gold records has to be in the window. The numbers are in `data/v11/lint_report.json` under `overlap`. They are measured and nothing is gated on them: v11 is frozen, and no question is dropped or reworded. A limit on overlap, and prompts that word a question the way its owner would instead of the way the record did, belong to `v12`, the next question set.
 
 ### The sealed half
 
@@ -292,17 +315,22 @@ The linter judges each answer key against the whole pool, not just its own quest
 
 Every release gate is code with a pass or a fail. Whether a question set may back a standard result comes from its gates and its manifest.
 
+The report also carries one measurement that no rule and no gate reads: `overlap`, how much of each question's wording is already in its gold records. [The question set: v11](#the-question-set-v11) has the table.
+
+Two commands keep a frozen set's reports in step with the harness without touching its questions: `parsica-recall relint` writes a set's lint report and gate results again under the current lint, and `parsica-recall reference` runs the oracle and plain BM25 on it again and rewrites `reference.json` (with `--check` it compares and writes nothing).
+
 ## What is not in this release
 
 - **Standard tracks** (1k, 10k, 30k, 50k). The pool's first 10,000 records are here; a larger pool and the runner's track mode come later. Until then every result prints `standard=no`.
 - **Sealed scoring.** The sealed half exists and is committed to by hash. Nobody is scoring against it yet.
+- **A limit on word overlap.** The lint measures how much of a question's wording is in its gold records and gates nothing on it. A gate, and questions written under it, come with `v12`, the next question set.
 - **Fullstack mode**, where an answer model reads the window. It is on the roadmap, and spec section 11 fixes its rules. When it is built it will also record what the answer model spends: its input and output tokens.
 - **Token efficiency.** The size of what a system returns for each question, counted in tokens with no model, so it stays deterministic. It is on the beta roadmap. Whether it is scored or only reported, and which tokenizer counts, are not decided.
 - **Other providers for the pool generator.** The question builder runs on Anthropic, OpenAI, Google or an endpoint of your own; `generate-pool` runs on Anthropic only.
 
 ## Files
 
-- `parsica_recall/`: the harness. `run_benchmark.py` (the runner), `results_file.py` (the no-code path), `compare_results.py`, `adapters.py` (the adapter contract), `reference_adapters.py`, `recall_common.py` (the normalizer, record ids, bands and the chance model, shared by everything), `lint_validator.py`, `relint_set.py`, `generate_questions.py`, `generate_pool.py`, `export_planted_pairs.py`, `show_questions.py`, `show_pool.py`, and `cli.py` (the `parsica-recall` command)
+- `parsica_recall/`: the harness. `run_benchmark.py` (the runner), `results_file.py` (the no-code path), `compare_results.py`, `adapters.py` (the adapter contract), `reference_adapters.py`, `recall_common.py` (the normalizer, record ids, bands, the chance model and the result-line check, shared by everything), `lint_validator.py`, `relint_set.py` (the lint and the reference runs again on a frozen set), `generate_questions.py`, `generate_pool.py`, `export_planted_pairs.py`, `show_questions.py`, `show_pool.py`, and `cli.py` (the `parsica-recall` command)
 - `parsica_recall_lint_spec.json`: the lint's rules and gates
 - `data/v11/`: the current question set, public half
 - `data/pool-v1/`: the public pool and its generation record
@@ -315,6 +343,10 @@ Every release gate is code with a pass or a fail. Whether a question set may bac
 - `docs/live_http_adapter.md`: a read-only HTTP adapter for live mode
 - `tests/`: `python -m unittest discover -s tests`
 - `tools/check_dist.py` and `tools/dist_files.txt`: the check a built package has to pass before it is uploaded, against a list of every file it may hold
+
+## Thanks
+
+- [adamdotenv](https://x.com/adamdotenv), for the feedback on v11 that 1.0.0b5 answers: `hard@k` on the result line, the check of every committed result line, the word overlap measurement, and the reason for interim written beside the word.
 
 ## License and contact
 
