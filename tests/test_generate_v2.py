@@ -615,7 +615,7 @@ def lint_item(answer, gold_text, category="direct_recall_user", alts=(), answer_
 
 class LintSpec3Tests(unittest.TestCase):
     def test_a_time_of_day_passes_the_length_rule_and_a_short_initialism_does_not(self):
-        self.assertEqual(spec()["spec_version"], "v10-lint-spec-3")
+        self.assertEqual(spec()["spec_version"], "v10-lint-spec-4")
         found = lint_item("9PM", "The night shift handover moved to 9PM starting next week for everyone.")
         self.assertNotIn("PRIMARY_ANSWER_TOO_SHORT", found)
         found = lint_item("Ohio State University", "She finished her degree at Ohio State University last spring.",

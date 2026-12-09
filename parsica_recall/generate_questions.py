@@ -2367,6 +2367,8 @@ def _run_reference(q_path: str, c_path: str, store_ids: bool) -> Tuple[Dict[str,
                 "result_line": res["result_line"], "verified": res["verification"]["status"],
                 "records_hash": res["manifest"]["records_hash"], "gold": h["recall"], "skill": h["skill"],
                 "chance": h["chance"], "mrr": h["mrr"], "version_pct": h["version_pct"],
+                # The hard set: how many of the set's questions it holds, and gold on them at each k.
+                "hard": {"n": h["hard"]["n"], "gold": h["hard"]["recall"]},
                 "exact": res["diagnostics"]["exact"]["recall"], "family": res["diagnostics"]["family"]["recall"],
                 # Per category and per difficulty: n and gold at each k, so a reader sees where
                 # the floor sits inside the set, not only its average.

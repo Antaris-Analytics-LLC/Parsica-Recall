@@ -1,11 +1,15 @@
 """Tests for the release step: which question set is current, how the versions gate reads a
-set's sealed half, and relint_set.py, which re-lints a frozen set in place when a release
-makes it current. Standard library only, like the rest of the suite."""
+set's sealed half, relint_set.py, which re-lints a frozen set in place when a release makes
+it current and runs its reference adapters again when the result line changes, and the
+result lines and calibration numbers this repository commits, each held to the spec and to
+the file it came from. Standard library only, like the rest of the suite."""
 
 import contextlib
 import io
+import glob
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -178,6 +182,274 @@ class RelintShippedTests(unittest.TestCase):
         self.assertEqual(public["qset_version"], rc.CURRENT_QSET)
         self.assertEqual(sealed["qset_version"], rc.CURRENT_QSET + rc.SEALED_SUFFIX)
         self.assertEqual(sealed["split"]["public"]["qset_version"], public["qset_version"])
+
+
+def result_lines_in(path):
+    """Every one-line result written out in a text file: a line that starts with the spec's name."""
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip().startswith(rc.SPEC_VERSION + " track=")]
+
+
+class CommittedResultLineTests(unittest.TestCase):
+    """Every one-line result this repository commits is a complete line by spec section 6,
+    and every calibration number in the README is the number in the file it came from.
+
+    The lines are the ones in the README and the docs, and the two in the reference.json of
+    the current question set (and of its sealed half, in a tree that holds it). An older set
+    kept in a development tree is a record of the harness that built it, and is not held to
+    a later spec."""
+
+    PUBLIC, SEALED = os.path.join("data", rc.CURRENT_QSET), os.path.join("sealed", rc.CURRENT_QSET + rc.SEALED_SUFFIX)
+
+    def setUp(self):
+        if not os.path.isfile(os.path.join(REPO, self.PUBLIC, "reference.json")):
+            self.skipTest(f"{self.PUBLIC} not built")
+        sealed_held = os.path.isfile(os.path.join(REPO, self.SEALED, "reference.json"))
+        self.HALVES = (self.PUBLIC, self.SEALED) if sealed_held else (self.PUBLIC,)
+        self.reference = read_json(os.path.join(REPO, self.PUBLIC, "reference.json"))
+        with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
+            self.readme = f.read()
+
+    def table(self, header_starts):
+        """The rows of the README table whose header line starts with header_starts, as lists of cells."""
+        lines = self.readme.split("\n")
+        start = next(i for i, line in enumerate(lines) if line.startswith(header_starts))
+        rows = []
+        for line in lines[start + 2:]:
+            if not line.startswith("|"):
+                break
+            rows.append([cell.strip() for cell in line.strip().strip("|").split("|")])
+        return rows
+
+    def test_every_line_in_the_readme_and_the_docs_is_complete(self):
+        paths = [os.path.join(REPO, "README.md")] + sorted(glob.glob(os.path.join(REPO, "docs", "*.md")))
+        found = {os.path.relpath(path, REPO): result_lines_in(path) for path in paths}
+        self.assertEqual(len(found["README.md"]), 1)
+        self.assertGreaterEqual(len(found[os.path.join("docs", "spec.md")]), 1)
+        self.assertGreaterEqual(len(found[os.path.join("docs", "adapting.md")]), 2)
+        for path, lines in found.items():
+            for line in lines:
+                self.assertEqual(rc.check_result_line(line), [], (path, line))
+
+    def test_every_reference_line_is_complete_and_agrees_with_its_record_and_its_manifest(self):
+        for half in self.HALVES:
+            folder = os.path.join(REPO, half)
+            reference, manifest = read_json(os.path.join(folder, "reference.json")), read_json(
+                os.path.join(folder, "manifest.json"))
+            questions = read_json(os.path.join(folder, "questions.json"))
+            answerable = [q for q in questions if q["category"] != "abstention"]
+            self.assertEqual(reference["qset_version"], manifest["qset_version"], half)
+            self.assertEqual(sorted(reference["runs"]), ["bm25", "oracle"], half)
+            floor = reference["runs"]["bm25"]["gold"]
+            for name, run in reference["runs"].items():
+                where = (half, name)
+                line = run["result_line"]
+                self.assertEqual(rc.check_result_line(line), [], where)
+                f = rc.result_line_fields(line)
+                k = f["k"]
+                self.assertEqual(f["qset"], f"{manifest['qset_version']}@{manifest['files']['questions.json'][:8]}", where)
+                self.assertEqual(f["writer"], rc.writer_label(manifest["model"]), where)
+                self.assertEqual((f["track"], f["standard"]), ("none", "no"), where)
+                self.assertEqual((f["verified"], run["verified"]), ("yes", "yes"), where)
+                self.assertTrue(f["adapter"].startswith(name + "@"), where)
+                # each figure on the line is the figure in the run's own record
+                for kk, value in run["gold"].items():
+                    self.assertEqual(f[f"gold@{kk}"], str(value), where + (kk,))
+                self.assertEqual(f[f"skill@{k}"], str(run["skill"][k]), where)
+                self.assertEqual(f[f"chance@{k}"], str(run["chance"][k]), where)
+                self.assertEqual(f[f"hard@{k}"], str(run["hard"]["gold"][k]), where)
+                self.assertEqual(f[f"mrr@{f['window']}"], str(run["mrr"]), where)
+                self.assertEqual(f["version"], str(run["version_pct"]), where)
+                # the floor on both lines is plain BM25's own gold at the headline k
+                self.assertEqual(f[f"floor@{k}"], str(floor[k]), where)
+                # the hard set and the categories are counted over this set's own questions
+                self.assertEqual(run["hard"]["n"], sum(1 for q in answerable if q["category"] in rc.HARD_CATEGORIES),
+                                 where)
+                self.assertEqual({c: t["n"] for c, t in run["by_category"].items()},
+                                 {c: sum(1 for q in answerable if q["category"] == c)
+                                  for c in {q["category"] for q in answerable}}, where)
+                self.assertRegex(run["records_hash"], r"^sha256:[0-9a-f]{64}$", where)
+            oracle = reference["runs"]["oracle"]
+            self.assertEqual(oracle["gold"][rc.result_line_fields(oracle["result_line"])["k"]], 100.0, half)
+            self.assertEqual(oracle["hard"]["gold"][rc.result_line_fields(oracle["result_line"])["k"]], 100.0, half)
+
+    def test_the_readme_line_and_the_adapting_guide_line_are_plain_bm25s_reference_line(self):
+        line = self.reference["runs"]["bm25"]["result_line"]
+        self.assertEqual(result_lines_in(os.path.join(REPO, "README.md")), [line])
+        self.assertIn(line, result_lines_in(os.path.join(REPO, "docs", "adapting.md")))
+
+    def test_the_calibration_table_is_the_reference_file(self):
+        rows = {row[0]: row[1:] for row in self.table("| Adapter | gold@1 |")}
+        self.assertEqual(sorted(rows), ["bm25", "oracle"])
+        for name, cells in rows.items():
+            run = self.reference["runs"][name]
+            want = [run["gold"]["1"], run["gold"]["5"], run["gold"]["10"], run["gold"]["15"], run["skill"]["15"],
+                    run["hard"]["gold"]["15"], round(run["mrr"], 3), run["version_pct"]]
+            self.assertEqual([float(c) for c in cells], want, name)
+
+    def test_the_hard_set_sentence_is_the_reference_file(self):
+        bm25 = self.reference["runs"]["bm25"]
+        hard_n = bm25["hard"]["n"]
+        rest = [t for c, t in bm25["by_category"].items() if c not in rc.HARD_CATEGORIES]
+        rest_n = sum(t["n"] for t in rest)
+        rest_hits = sum(round(t["n"] * t["gold"]["15"] / 100.0) for t in rest)
+        sentence = (f"plain BM25 scores {bm25['hard']['gold']['15']} on their {hard_n} questions and "
+                    f"{round(100.0 * rest_hits / rest_n, 2)} on the other {rest_n}")
+        self.assertIn(sentence, self.readme)
+        self.assertIn(f"{hard_n} of v11's {hard_n + rest_n} answerable questions", self.readme)
+
+    def test_the_overlap_table_is_the_lint_report_and_the_reference_file(self):
+        overlap = read_json(os.path.join(REPO, self.PUBLIC, "lint_report.json"))["overlap"]
+        by_category = self.reference["runs"]["bm25"]["by_category"]
+        rows = self.table("| Category | Questions | Mean share")
+        self.assertEqual(sorted(row[0] for row in rows), sorted(overlap["by_category"]))
+        for category, questions, share, over, gold in rows:
+            stats = overlap["by_category"][category]["content_words"]
+            self.assertEqual(int(questions), stats["n"], category)
+            self.assertEqual(share, f"{100.0 * stats['mean']:.1f}%", category)
+            self.assertEqual(int(over), stats["over_mark"], category)
+            self.assertEqual(float(gold), by_category[category]["gold"]["15"], category)
+        shares = [float(row[2].rstrip("%")) for row in rows]
+        self.assertEqual(shares, sorted(shares, reverse=True))  # the table runs from most shared to least
+        whole = overlap["content_words"]
+        self.assertEqual(overlap["mark"], 0.5)
+        self.assertIn(f"the mean share is {round(100.0 * whole['mean'])}%, and {whole['over_mark']} of the "
+                      f"{overlap['answerable']} answerable questions have more than half", self.readme)
+
+    def test_the_first_interim_says_why(self):
+        manifest = read_json(os.path.join(REPO, self.PUBLIC, "manifest.json"))
+        report = read_json(os.path.join(REPO, self.PUBLIC, "lint_report.json"))
+        self.assertEqual(manifest["lint"]["failed_gates"], ["GATE_CATEGORY_MINIMUMS"])
+        line = next(line for line in self.readme.split("\n") if "interim" in line)
+        self.assertIn("`GATE_CATEGORY_MINIMUMS`", line)
+        counts = report["summary"]["category_counts"]
+        short = {c: n for c, n in counts.items() if n < 25}
+        self.assertEqual(sorted(short), ["correction_handling", "knowledge_update", "recency_preference"])
+        for category, n in short.items():
+            self.assertIn(f"{category} {n}", line)
+
+    @unittest.skipUnless(os.environ.get("RECALL_SLOW_TESTS"),
+                         "set RECALL_SLOW_TESTS=1 to run the oracle and plain BM25 on both v11 halves again "
+                         "(about 5 minutes each)")
+    def test_the_reference_runs_reproduce_each_committed_file(self):
+        for half in self.HALVES:
+            before = read_bytes(os.path.join(REPO, half, "reference.json"))
+            result = rs.check_reference(os.path.join(REPO, half))
+            self.assertEqual(result["differences"], [], half)
+            self.assertEqual(result["notes"], [], half)  # on the machine that wrote it, the bytes agree too
+            self.assertEqual(read_bytes(os.path.join(REPO, half, "reference.json")), before, half)
+
+
+class ReferenceFreshSetTests(tg.GenTestCase):
+    """relint_set.py's reference step on a set the generator just froze writes the generator's
+    own bytes, and its check names what differs and writes nothing."""
+
+    def fresh(self):
+        res = self.gen(tg.toolboxes(24), "direct_recall_user=2,vocabulary_gap=2,abstention=1")
+        self.assertTrue(res["check"]["ok"])
+        return res["out"]
+
+    def test_the_reference_step_matches_what_the_generator_wrote(self):
+        out = self.fresh()
+        files = SET_FILES + ("reference.json",)
+        before = {name: read_bytes(os.path.join(out, name)) for name in files}
+        result = rs.rerun_reference(out)
+        self.assertEqual({name: read_bytes(os.path.join(out, name)) for name in files}, before)
+        self.assertEqual(result["qset_version"], "set-a")
+        self.assertEqual(sorted(result["lines"]), ["bm25", "oracle"])
+        for line in result["lines"].values():
+            self.assertEqual(rc.check_result_line(line), [], line)
+        runs = read_json(os.path.join(out, "reference.json"))["runs"]
+        self.assertEqual(runs["bm25"]["hard"]["n"], 2)  # the two vocabulary_gap questions
+        self.assertEqual(set(runs["bm25"]["by_category"]), {"direct_recall_user", "vocabulary_gap"})
+        os.remove(os.path.join(out, "reference.json"))
+        rs.rerun_reference(out)
+        self.assertEqual(read_bytes(os.path.join(out, "reference.json")), before["reference.json"])
+
+    def test_the_check_names_what_differs_and_writes_nothing(self):
+        out = self.fresh()
+        r_path = os.path.join(out, "reference.json")
+        clean = rs.check_reference(out)
+        self.assertEqual((clean["differences"], clean["notes"]), ([], []))
+        good = read_json(r_path)
+        # a line from an older harness: no hard set on the line or in the record
+        stale = json.loads(json.dumps(good))
+        bm25 = stale["runs"]["bm25"]
+        bm25["result_line"] = " ".join(p for p in bm25["result_line"].split() if not p.startswith("hard@"))
+        del bm25["hard"]
+        stale["runs"]["oracle"]["gold"]["1"] = 12.5
+        stale["runs"]["extra"] = {}
+        rs._dump(r_path, stale)
+        written = read_bytes(r_path)
+        found = rs.check_reference(out)["differences"]
+        self.assertEqual(read_bytes(r_path), written)  # the check wrote nothing
+        self.assertTrue(any(d.startswith("bm25: the result line differs") for d in found), found)
+        self.assertIn("bm25: reference.json has no hard", found)
+        self.assertIn("oracle: gold differs", found)
+        self.assertIn("extra: reference.json holds a run the harness does not make", found)
+        self.assertNotIn("oracle: records_hash differs", found)
+        # scores that agree with a records_hash that does not: a note, not a difference
+        other = json.loads(json.dumps(good))
+        other["runs"]["bm25"]["records_hash"] = "sha256:" + "0" * 64
+        rs._dump(r_path, other)
+        result = rs.check_reference(out)
+        self.assertEqual(result["differences"], [])
+        self.assertEqual(len(result["notes"]), 1)
+        self.assertIn("bm25: every figure agrees and records_hash differs", result["notes"][0])
+        os.remove(r_path)
+        with self.assertRaises(rs.RelintError):
+            rs.check_reference(out)
+
+    def test_the_reference_step_refuses_what_relint_refuses(self):
+        out = self.fresh()
+        m_path, r_path = os.path.join(out, "manifest.json"), os.path.join(out, "reference.json")
+        before = read_bytes(r_path)
+        m = read_json(m_path)
+        rs._dump(m_path, dict(m, status="broken", status_reason="broken: the oracle did not score 100"))
+        for step in (rs.rerun_reference, rs.check_reference):
+            with self.assertRaises(rs.RelintError):
+                step(out)
+        rs._dump(m_path, m)
+        q_path = os.path.join(out, "questions.json")
+        questions = read_json(q_path)
+        questions[0]["question"] = questions[0]["question"] + " (edited)"
+        rs._dump(q_path, questions)
+        for step in (rs.rerun_reference, rs.check_reference):
+            with self.assertRaises(rs.RelintError):
+                step(out)
+            with self.assertRaises(rs.RelintError):
+                step(self.tmp)  # not a set at all
+        self.assertEqual(read_bytes(r_path), before)
+
+    def test_cli(self):
+        out = self.fresh()
+        r_path = os.path.join(out, "reference.json")
+        before = read_bytes(r_path)
+
+        def run(*argv):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = rs.main_reference(list(argv))
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        code, text, _ = run(out)
+        self.assertEqual(code, 0)
+        self.assertIn("set-a, reference.json rewritten", text)
+        self.assertEqual(len(re.findall(r"^  recall/1\.0 track=none ", text, re.M)), 2)
+        self.assertEqual(read_bytes(r_path), before)
+        code, text, _ = run("--check", out)
+        self.assertEqual(code, 0)
+        self.assertIn("set-a, reference.json is what the runs give", text)
+        tampered = read_json(r_path)
+        tampered["runs"]["bm25"]["mrr"] = 0.0
+        rs._dump(r_path, tampered)
+        code, text, _ = run("--check", out)
+        self.assertEqual(code, 1)
+        self.assertIn("set-a, reference.json is NOT what the runs give", text)
+        self.assertIn("DIFFERS bm25: mrr differs", text)
+        code, _, err = run("--check", os.path.join(self.tmp, "nowhere"))
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err)
 
 
 class RelintFreshSetTests(tg.GenTestCase):

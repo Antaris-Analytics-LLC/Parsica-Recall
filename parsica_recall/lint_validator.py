@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import statistics
 import sys
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
@@ -470,9 +471,7 @@ def r_vocab_gap_verbatim(item, rule, ctx):
 def r_vocab_gap_overlap(item, rule, ctx):
     if item.get("category") != "vocabulary_gap":
         return []
-    qt = set(rc.tokenize(item.get("question")))
-    gt = set(" ".join(_gold_norms(item, ctx)).split())
-    ratio = len(qt & gt) / len(qt) if qt else 0.0
+    ratio = rc.question_overlap(item.get("question"), _gold_norms(item, ctx))["all_words"] or 0.0
     if ratio > rule["match"].get("max_overlap", 0.55):
         return [_finding(rule, "vocab_gap_overlap_too_high", f"Question/gold token overlap too high: {ratio:.2f}",
                          value=round(ratio, 3))]
@@ -618,7 +617,7 @@ def lint_item(item: Dict[str, Any], idx: int, ctx: Context) -> Dict[str, Any]:
             findings.append(f)
             status = _update_status(status, f.suggested_review_status)
     has_error = any(f.severity == "error" for f in findings)
-    return {
+    out = {
         "index": idx,
         "id": item.get("id"),
         "category": item.get("category"),
@@ -627,6 +626,50 @@ def lint_item(item: Dict[str, Any], idx: int, ctx: Context) -> Dict[str, Any]:
         "proposed_review_status": status,
         "findings": [asdict(f) for f in findings],
         "publishable": status == "publish" and not has_error,
+    }
+    if not _is_abstention(item):  # an abstention question has no gold record to share words with
+        shares = rc.question_overlap(item.get("question"), _gold_norms(item, ctx))
+        out["overlap"] = {name: None if x is None else round(x, 4) for name, x in shares.items()}
+    return out
+
+
+def _overlap_stats(values: List[float], mark: float) -> Dict[str, Any]:
+    over = sum(1 for x in values if x > mark)
+    return {"n": len(values), "mean": round(sum(values) / len(values), 4) if values else None,
+            "median": round(statistics.median(values), 4) if values else None,
+            "over_mark": over, "over_mark_pct": round(100.0 * over / len(values), 2) if values else None}
+
+
+def overlap_profile(questions: List[Dict[str, Any]], ctx: Context) -> Dict[str, Any]:
+    """How much of each answerable question's wording is already in its gold records, for
+    the set and for each category (spec section 9). Measured and reported; no rule and no
+    gate reads it. Each share is rc.question_overlap's, unrounded; the items of the report
+    carry the same two shares, rounded."""
+    mark = float(ctx.const.get("overlap_mark", rc.OVERLAP_MARK))
+    rows = []
+    for q in questions:
+        if not _is_abstention(q):
+            shares = rc.question_overlap(q.get("question"), _gold_norms(q, ctx))
+            rows.append((q.get("category") or "unknown", shares))
+
+    def table(group: List[Dict[str, Optional[float]]]) -> Dict[str, Any]:
+        return {name: _overlap_stats([s[name] for s in group if s[name] is not None], mark)
+                for name in ("content_words", "all_words")}
+
+    by_category: Dict[str, List[Dict[str, Optional[float]]]] = defaultdict(list)
+    for category, shares in rows:
+        by_category[category].append(shares)
+    return {
+        "definition": "For each answerable question, the share of its distinct words that also appear in its "
+                      "gold records, all of them taken together; words are recall_common.normalize's tokens on "
+                      "both sides. content_words leaves out recall_common.STOPWORDS first; all_words keeps every "
+                      "word, which is the measure of VOCAB_GAP_QUESTION_OVERLAP_TOO_HIGH. n counts the questions "
+                      "with at least one such word, mean and median are over those, and over_mark counts the "
+                      "ones whose share is above mark. Measured and reported: no rule and no gate reads it.",
+        "mark": mark,
+        "answerable": len(rows),
+        **table([shares for _, shares in rows]),
+        "by_category": {category: table(group) for category, group in sorted(by_category.items())},
     }
 
 
@@ -821,6 +864,7 @@ def lint(questions: List[Dict[str, Any]], records: List[Dict[str, Any]], spec: D
             "category_counts": dict(sorted(Counter(it["category"] for it in items).items())),
             "proposed_review_status_counts": dict(sorted(Counter(it["proposed_review_status"] for it in items).items())),
         },
+        "overlap": overlap_profile(questions, ctx),
         "gates": gates,
         "gates_passed": not failed,
         "failed_gates": failed,

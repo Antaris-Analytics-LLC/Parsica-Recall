@@ -327,7 +327,9 @@ class RunTests(unittest.TestCase):
         parts = res["result_line"].split()
         names = [p.split("=", 1)[0] for p in parts]
         self.assertEqual(names.index("writer"), names.index("qset") + 1)
+        self.assertEqual(names.index("hard@5"), names.index("skill@5") + 1)
         self.assertEqual(names.index("floor@5"), names.index("chance@5") + 1)
+        self.assertEqual(rc.check_result_line(res["result_line"]), [])
 
     def test_loader_takes_a_list_of_current_records(self):
         pool_ids = {rc.record_id(t) for t in self.texts}
@@ -422,6 +424,8 @@ class RunTests(unittest.TestCase):
         res = rb.run_benchmark(SecondRunEmpty, "test", os.path.join(self.tmp, "questions.json"),
                                os.path.join(self.tmp, "corpus.jsonl"), verify=True, quiet=True, passes=["order"])
         self.assertEqual(res["verification"]["status"], "unstable")
+        self.assertIn("verified=unstable spread@5=", res["result_line"])
+        self.assertEqual(rc.check_result_line(res["result_line"]), [])
         self.assertIn("run-to-run noise", res["extra_passes"]["order"]["note"])
         self.assertTrue(any("tables come from the first run" in n for n in res["notes"]))
         self.assertEqual(res["extra_passes"]["order"]["base_verification"], "unstable")
@@ -528,12 +532,65 @@ class WriterAndFloorTests(unittest.TestCase):
 
     def test_floor_counted_by_hand(self):
         res, _ = self.run_with(_ScoredAdapter)
-        self.assertEqual(res["floor"], {"adapter": "bm25@1.0", "gold": {"1": 33.33, "5": 66.67, "10": 66.67}, "n": 3})
+        # q3 is the one hard-set question here: complete at rank 1, so not at k=1 and from k=5 on
+        self.assertEqual(res["floor"], {"adapter": "bm25@1.0", "gold": {"1": 33.33, "5": 66.67, "10": 66.67}, "n": 3,
+                                        "hard": {"1": 0.0, "5": 100.0, "10": 100.0}, "hard_n": 1})
         floor = rb.reference_floor(rb.Pool([make_record(t) for t in self.texts]), self.questions, rc.band_for(120))
         self.assertEqual(floor, res["floor"])
         h = res["headline"]
         self.assertEqual(h["lift"], {k: round(h["recall"][k] - v, 2) for k, v in res["floor"]["gold"].items()})
         self.assertIn(f"floor@5=66.67", res["result_line"])
+
+    def test_hard_set_counted_by_hand(self):
+        from parsica_recall.adapters import get_adapter
+        res, out = self.run_with(lambda: get_adapter("bm25"), quiet=False)
+        hard = res["headline"]["hard"]
+        self.assertEqual(hard["categories"], ["paraphrase_recall", "cross_session", "vocabulary_gap"])
+        self.assertEqual(hard["n"], 1)  # q3, the cross_session question
+        self.assertEqual(hard["recall"], {"1": 0.0, "5": 100.0, "10": 100.0})
+        self.assertEqual(hard["recall"], res["by_category"]["cross_session"]["gold"])
+        self.assertEqual(hard["chance"], res["by_category"]["cross_session"]["chance"])
+        self.assertEqual(hard["lift"], {"1": 0.0, "5": 0.0, "10": 0.0})  # plain BM25 sits on its own floor
+        fields = rc.result_line_fields(res["result_line"])
+        self.assertEqual(fields["hard@5"], "100.0")
+        names = list(fields)
+        self.assertEqual(names.index("hard@5"), names.index("skill@5") + 1)
+        self.assertIn("Hard set: gold@5 100.0% on the 1 questions of paraphrase_recall, cross_session, "
+                      "vocabulary_gap", out)
+
+    def test_hard_is_na_when_the_set_has_no_such_question(self):
+        with open(self.qpath, "w", encoding="utf-8") as f:
+            json.dump([q for q in self.questions if q["category"] != "cross_session"], f)
+        res, out = self.run_with(_ScoredAdapter, quiet=False)
+        self.assertEqual(res["headline"]["hard"]["n"], 0)
+        self.assertIsNone(res["headline"]["hard"]["recall"]["5"])
+        self.assertEqual(res["floor"]["hard_n"], 0)
+        self.assertIn("hard@5=n/a", res["result_line"])
+        self.assertEqual(rc.check_result_line(res["result_line"]), [])
+        self.assertIn("Hard set: none of these questions is in", out)
+
+    def test_an_unstable_run_reports_the_mean_hard_set(self):
+        class SecondRunEmpty(_ScoredAdapter):
+            made = 0
+
+            def setup(self, workspace, mode="file"):
+                super().setup(workspace, mode)
+                SecondRunEmpty.made += 1
+                self.empty = SecondRunEmpty.made == 2
+
+            def search(self, query, limit):
+                return [] if self.empty else super().search(query, limit)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = rb.run_benchmark(SecondRunEmpty, "test", self.qpath, self.cpath, verify=True, quiet=True)
+        self.assertEqual(res["verification"]["status"], "unstable")
+        hard = res["headline"]["hard"]
+        self.assertEqual(hard["n"], 1)
+        self.assertEqual(hard["recall"]["5"], 50.0)  # q3 found by the first run and not by the second
+        self.assertEqual(hard["skill"]["5"], round(100.0 * rc.skill(0.5, hard["chance"]["5"] / 100.0), 2))
+        self.assertEqual(hard["lift"]["5"], -50.0)   # plain BM25 has it at 5
+        self.assertIn("hard@5=50.0", res["result_line"])
+        self.assertEqual(rc.check_result_line(res["result_line"]), [])
 
     def test_plain_bm25_sits_on_its_own_floor(self):
         from parsica_recall.adapters import get_adapter
@@ -575,6 +632,133 @@ class WriterAndFloorTests(unittest.TestCase):
         self.assertNotIn("reference.json gives", out)
 
 
+class ResultLineCheckTests(unittest.TestCase):
+    """rc.check_result_line holds a line to spec section 6 (amended December 9, 2026). The
+    lines here have the shape of plain BM25 on v11; the checker reads a line and nothing else."""
+
+    GOOD = ("recall/1.0 track=none band=L N=10000 k=15 window=20 qset=v11@2e5b2c03 "
+            "writer=anthropic/claude-opus-5-5 gold@15=87.58 skill@15=87.56 hard@15=65.38 gold@1=59.66 gold@5=82.36 "
+            "gold@10=85.89 gold@20=88.5 mrr@20=0.69 version=48.48 chance@15=0.1449 floor@15=87.58 ceiling5=516 "
+            "adapter=bm25@1.0 verified=yes standard=no")
+    LIVE = ("recall/1.0 track=live band=S N=150 k=5 window=10 qset=mine@0a1b2c3d writer=unknown gold@5=100.0 "
+            "skill@5=100.0 hard@5=n/a gold@1=50.0 gold@10=100.0 mrr@10=0.75 version=100.0 chance@5=3.3333 "
+            "floor@5=n/a ceiling5=7 adapter=custom:my.store@0.3 verified=yes standard=no")
+    NO_SIZE = ("recall/1.0 track=live band=unknown N=unknown window=25 qset=mine@0a1b2c3d writer=unknown "
+               "gold@1=50.0 gold@5=100.0 gold@10=100.0 gold@15=100.0 gold@20=100.0 gold@25=100.0 mrr@25=0.75 "
+               "version=n/a adapter=custom:my.store@0.3 verified=no pool=unknown standard=no")
+
+    def problems(self, line, old=None, new=""):
+        if old is not None:
+            self.assertIn(old, line)
+            line = " ".join(line.replace(old, new).split())
+        return rc.check_result_line(line)
+
+    def assert_problem(self, text, line, old=None, new=""):
+        found = self.problems(line, old, new)
+        self.assertTrue(any(text in p for p in found), (text, found))
+
+    def test_complete_lines_pass(self):
+        for line in (self.GOOD, self.LIVE, self.NO_SIZE):
+            self.assertEqual(rc.check_result_line(line), [], line)
+        self.assertEqual(self.problems(self.GOOD, "hard@15=65.38", "hard@15=n/a"), [])
+        self.assertEqual(self.problems(self.GOOD, "version=48.48", "version=n/a"), [])
+        self.assertEqual(self.problems(self.LIVE, "verified=yes", "verified=no pool=changed"), [])
+        self.assertEqual(self.problems(self.GOOD, "verified=yes", "verified=unstable spread@15=1.2"), [])
+        # a k above the pool's ceiling is left off, and the line says when that k is the headline
+        self.assertEqual(self.problems(self.GOOD, "gold@20=88.5 "), [])
+        self.assertEqual(self.problems(self.GOOD, "verified=yes", "verified=yes above_ceiling=k15"), [])
+        standard = self.GOOD.replace("track=none", "track=10k").replace("standard=no", "standard=yes")
+        self.assertEqual(rc.check_result_line(standard), [])
+
+    def test_fields(self):
+        fields = rc.result_line_fields(self.GOOD)
+        self.assertEqual((fields["N"], fields["hard@15"], fields["adapter"]), ("10000", "65.38", "bm25@1.0"))
+        self.assertEqual(list(fields)[:4], ["track", "band", "N", "k"])
+        self.assertEqual(rc.result_line_fields("recall/1.0 stray k=5"), {"k": "5"})
+
+    def test_a_missing_field_is_named(self):
+        for field in ("track=none", "band=L", "N=10000", "k=15", "window=20", "qset=v11@2e5b2c03",
+                      "writer=anthropic/claude-opus-5-5", "gold@15=87.58", "skill@15=87.56", "hard@15=65.38",
+                      "mrr@20=0.69", "version=48.48", "chance@15=0.1449", "floor@15=87.58", "ceiling5=516",
+                      "adapter=bm25@1.0", "verified=yes", "standard=no"):
+            if field in ("N=10000", "k=15"):  # without N the band is unknown, and the line reads as that kind
+                self.assertTrue(self.problems(self.GOOD, field), field)
+                continue
+            self.assert_problem(f"{field.split('=')[0]}= is missing", self.GOOD, field)
+        # the lines committed before November 22 and December 9 had no writer, floor or hard set
+        self.assertEqual(self.problems(self.GOOD, "writer=anthropic/claude-opus-5-5 "), ["writer= is missing"])
+
+    def test_the_band_follows_the_pool_size(self):
+        self.assert_problem("band=M is not the band for N=10000 (L)", self.GOOD, "band=L", "band=M")
+        self.assert_problem("k=10 is not the headline k for N=10000 (15)", self.GOOD, "k=15", "k=10")
+        self.assert_problem("window=15 is not the window for N=10000 (20)", self.GOOD, "window=20", "window=15")
+        self.assert_problem("gold@25= is not a field of this line (N=10000 is band L", self.GOOD,
+                            "mrr@20", "gold@25=90.0 mrr@20")
+        self.assert_problem("track=1k has N=1000, not N=10000", self.GOOD, "track=none", "track=1k")
+        self.assert_problem("track=big is not one of", self.GOOD, "track=none", "track=big")
+        self.assert_problem("N=many is neither a pool size nor unknown", self.GOOD, "N=10000", "N=many")
+
+    def test_order_and_repeats(self):
+        self.assert_problem("the fields are out of order", self.GOOD, "band=L N=10000", "N=10000 band=L")
+        self.assert_problem("the fields are out of order", self.GOOD, "hard@15=65.38 gold@1=59.66",
+                            "gold@1=59.66 hard@15=65.38")
+        self.assert_problem("verified= appears twice", self.GOOD, "standard=no", "verified=yes standard=no")
+        self.assert_problem("'extra' is not a field=value pair", self.GOOD, "standard=no", "extra standard=no")
+        self.assert_problem("note= is not a field of this line", self.GOOD, "standard=no", "note=1 standard=no")
+        self.assertEqual(rc.check_result_line("track=none band=L"), ["a result line starts with recall/1.0"])
+        self.assertEqual(rc.check_result_line(""), ["a result line starts with recall/1.0"])
+
+    def test_values(self):
+        self.assert_problem("gold@15=high is not a number", self.GOOD, "gold@15=87.58", "gold@15=high")
+        self.assert_problem("gold@15=187.58 is out of range", self.GOOD, "gold@15=87.58", "gold@15=187.58")
+        self.assert_problem("gold@20=80.0 is below gold@15=87.58", self.GOOD, "gold@20=88.5", "gold@20=80.0")
+        self.assert_problem("gold@15=50.0 is below gold@10=85.89", self.GOOD, "gold@15=87.58", "gold@15=50.0")
+        self.assert_problem("skill@15=90.0 is above gold@15=87.58", self.GOOD, "skill@15=87.56", "skill@15=90.0")
+        self.assert_problem("hard@15=none is not a number or n/a", self.GOOD, "hard@15=65.38", "hard@15=none")
+        self.assert_problem("mrr@20=1.5 is out of range", self.GOOD, "mrr@20=0.69", "mrr@20=1.5")
+        self.assert_problem("ceiling5=5.5 is not a whole number of records", self.GOOD, "ceiling5=516",
+                            "ceiling5=5.5")
+        self.assert_problem("qset=v11 is not name@", self.GOOD, "qset=v11@2e5b2c03", "qset=v11")
+        self.assert_problem("writer=opus is neither provider/model nor unknown", self.GOOD,
+                            "writer=anthropic/claude-opus-5-5", "writer=opus")
+        self.assert_problem("adapter=bm25 is not name@version", self.GOOD, "adapter=bm25@1.0", "adapter=bm25")
+        self.assert_problem("verified=maybe is not yes, no or unstable", self.GOOD, "verified=yes",
+                            "verified=maybe")
+        self.assert_problem("standard=maybe is not yes or no", self.GOOD, "standard=no", "standard=maybe")
+
+    def test_fields_that_go_together(self):
+        self.assert_problem("the floor is n/a on a live result and a number on every other", self.GOOD,
+                            "floor@15=87.58", "floor@15=n/a")
+        self.assert_problem("the floor is n/a on a live result and a number on every other", self.LIVE,
+                            "floor@5=n/a", "floor@5=80.0")
+        self.assert_problem("verified=unstable needs spread@15=", self.GOOD, "verified=yes", "verified=unstable")
+        self.assert_problem("spread@15= belongs to a run whose two passes differed", self.GOOD, "verified=yes",
+                            "verified=yes spread@15=1.2")
+        self.assert_problem("above_ceiling=k10 does not name the headline k (k15)", self.GOOD, "verified=yes",
+                            "verified=yes above_ceiling=k10")
+        self.assert_problem("pool= belongs to a live result", self.GOOD, "standard=no", "pool=changed standard=no")
+        self.assert_problem("pool=gone is not unknown or changed", self.LIVE, "standard=no",
+                            "pool=gone standard=no")
+        self.assert_problem("standard=yes needs a standard track and verified=yes", self.GOOD, "standard=no",
+                            "standard=yes")
+        self.assert_problem("standard=yes needs a standard track and verified=yes",
+                            self.GOOD.replace("track=none", "track=10k"), "verified=yes standard=no",
+                            "verified=no standard=yes")
+
+    def test_a_line_with_no_pool_size(self):
+        self.assert_problem("skill@25= is not a field of this line (with N=unknown", self.NO_SIZE,
+                            "mrr@25", "skill@25=50.0 mrr@25")
+        self.assert_problem("k= is not a field of this line (with N=unknown", self.NO_SIZE, "window=25",
+                            "k=25 window=25")
+        self.assert_problem("gold@20= is missing", self.NO_SIZE, "gold@20=100.0 ")
+        self.assert_problem("N=unknown and pool=unknown go together", self.NO_SIZE, "pool=unknown ")
+        self.assert_problem("N=unknown and pool=unknown go together", self.LIVE, "standard=no",
+                            "pool=unknown standard=no")
+        self.assert_problem("only a live result can have N=unknown", self.NO_SIZE, "track=live", "track=none")
+        self.assert_problem("band=XL is not the band for N=unknown (unknown)", self.NO_SIZE, "band=unknown",
+                            "band=XL")
+
+
 class LintTests(unittest.TestCase):
     def setUp(self):
         with open(lv.DEFAULT_SPEC, encoding="utf-8") as f:
@@ -600,6 +784,74 @@ class LintTests(unittest.TestCase):
         self.assertIn("answer_in_other_record", codes)
         self.assertIn("answer_in_question", codes)
         self.assertIn("key_edge_function_word", codes)
+
+    def test_question_overlap_counted_by_hand(self):
+        # eight distinct words, six of them in the record; without which, on and the it is four of five
+        self.assertEqual(rc.question_overlap("which cap goes on the dryer duct outside", [self.gold]),
+                         {"all_words": 0.75, "content_words": 0.8})
+        # a repeated word counts once, and a question's gold records are taken together
+        self.assertEqual(rc.question_overlap("cap cap vent", [self.gold])["all_words"], 0.5)
+        self.assertEqual(rc.question_overlap("cap cap vent", [self.gold, self.other]),
+                         {"all_words": 1.0, "content_words": 1.0})
+        # nothing to measure is None, never a zero
+        self.assertEqual(rc.question_overlap("the of a", [self.gold]),
+                         {"all_words": 2 / 3, "content_words": None})
+        self.assertEqual(rc.question_overlap("", [self.gold]), {"all_words": None, "content_words": None})
+        self.assertEqual(rc.question_overlap("zephyr quokka", []), {"all_words": 0.0, "content_words": 0.0})
+
+    def overlap_questions(self):
+        return [make_question("q1", "which cap goes on the dryer duct outside", "proper metal cap", [self.gold]),
+                make_question("q2", "what keeps rain out up top", "metal cap", [self.other],
+                              category="vocabulary_gap"),
+                {**make_question("q3", "what colour was the barn", "not mentioned", [], category="abstention",
+                                 answer_type="abstention"), "gold_ids": [], "gold_hashes": {}}]
+
+    def test_the_report_measures_overlap(self):
+        rep = lv.lint(self.overlap_questions(), self.records, self.spec)
+        profile = rep["overlap"]
+        self.assertEqual((profile["mark"], profile["answerable"]), (0.5, 2))  # the abstention item has no gold
+        # q1 is 0.75 of all words and 0.8 of content words; q2 shares no word with its record
+        self.assertEqual(profile["content_words"],
+                         {"n": 2, "mean": 0.4, "median": 0.4, "over_mark": 1, "over_mark_pct": 50.0})
+        self.assertEqual(profile["all_words"],
+                         {"n": 2, "mean": 0.375, "median": 0.375, "over_mark": 1, "over_mark_pct": 50.0})
+        self.assertEqual(list(profile["by_category"]), ["direct_recall_user", "vocabulary_gap"])
+        self.assertEqual(profile["by_category"]["direct_recall_user"]["content_words"],
+                         {"n": 1, "mean": 0.8, "median": 0.8, "over_mark": 1, "over_mark_pct": 100.0})
+        self.assertEqual(profile["by_category"]["vocabulary_gap"]["content_words"],
+                         {"n": 1, "mean": 0.0, "median": 0.0, "over_mark": 0, "over_mark_pct": 0.0})
+        items = {item["id"]: item for item in rep["items"]}
+        self.assertEqual(items["q1"]["overlap"], {"all_words": 0.75, "content_words": 0.8})
+        self.assertEqual(items["q2"]["overlap"], {"all_words": 0.0, "content_words": 0.0})
+        self.assertNotIn("overlap", items["q3"])
+
+    def test_overlap_is_measured_and_gates_nothing(self):
+        self.assertEqual(self.spec["constants"]["overlap_mark"], rc.OVERLAP_MARK)
+        # no gate of the lint spec reads the measurement, and the report adds none of its own
+        self.assertFalse([g["id"] for g in self.spec["gates"] if "overlap" in json.dumps(g).lower()])
+        reports = {}
+        for mark in (0.0, 0.9):  # the mark is the lint spec's constant
+            spec = json.loads(json.dumps(self.spec))
+            spec["constants"]["overlap_mark"] = mark
+            reports[mark] = lv.lint(self.overlap_questions(), self.records, spec)
+        low, high = reports[0.0], reports[0.9]
+        self.assertEqual([g["id"] for g in low["gates"]], [g["id"] for g in self.spec["gates"]])
+        self.assertEqual((low["overlap"]["mark"], low["overlap"]["content_words"]["over_mark"]), (0.0, 1))
+        self.assertEqual((high["overlap"]["mark"], high["overlap"]["content_words"]["over_mark"]), (0.9, 0))
+        # moving the mark moves the count above it and nothing else: no finding, no gate, no summary line
+        for part in ("items", "gates", "summary", "set_findings"):
+            self.assertEqual(low.get(part), high.get(part), part)
+
+    def test_the_vocabulary_gap_rule_reads_the_same_share(self):
+        q = make_question("q1", "which cap goes on the dryer duct outside", "proper metal cap", [self.gold],
+                          category="vocabulary_gap")
+        rep = lv.lint([q], self.records, self.spec)
+        found = [f for f in rep["items"][0]["findings"] if f["code"] == "vocab_gap_overlap_too_high"]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["value"], rep["items"][0]["overlap"]["all_words"])  # 0.75, above the rule's 0.55
+        q["question"] = "what keeps rain out up top"
+        codes, _ = self.codes(q)
+        self.assertNotIn("vocab_gap_overlap_too_high", codes)
 
     def test_must_rank_first_list_of_current_copies(self):
         stale = "the old plan was to paint the fence green before the spring rains arrive"
@@ -837,9 +1089,11 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(res["per_question"][0]["gold_rank"], 0)
         self.assertEqual((h["version_n"], h["version_pct"]), (1, 100.0))  # record_ts gave both gold records a ts
         self.assertIsNotNone(h["chance"]["5"])
-        for field in ("track=live", "band=S", "N=150", "k=5", "skill@5=", "version=100.0", "verified=yes"):
+        for field in ("track=live", "band=S", "N=150", "k=5", "skill@5=", "hard@5=n/a", "version=100.0",
+                      "verified=yes"):  # no question of this set is in the hard categories
             self.assertIn(field, res["result_line"])
         self.assertNotIn("pool=", res["result_line"])
+        self.assertEqual(rc.check_result_line(res["result_line"]), [])
         self.assertTrue(os.path.exists(os.path.join(self.tmp, f"recall_live_{__name__.replace('.', '_')}"
                                                               f"__FakeLiveAdapter_recall_curve.csv")))
 
@@ -859,6 +1113,9 @@ class LiveTests(unittest.TestCase):
                       "version=n/a"):
             self.assertIn(field, line)
         self.assertNotIn("skill@", line)
+        self.assertNotIn("hard@", line)  # no headline k, so no hard set on the line; the results file has it
+        self.assertEqual(h["hard"]["n"], 0)
+        self.assertEqual(rc.check_result_line(line), [])
         self.assertIsNone(h["chance"]["5"])
         self.assertIn("pool size unknown: the adapter has no list_ids()", res["standard"]["reasons"])
         for group in list(res["by_category"].values()) + list(res["by_difficulty"].values()):
@@ -876,6 +1133,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(res["verification"]["status"], "no")
         self.assertIn("pool=changed", res["result_line"])
         self.assertIn("verified=no", res["result_line"])
+        self.assertEqual(rc.check_result_line(res["result_line"]), [])
 
     def test_redact_keeps_ids_ranks_and_scores(self):
         self.assertEqual(self.run_cli("--redact"), 0)

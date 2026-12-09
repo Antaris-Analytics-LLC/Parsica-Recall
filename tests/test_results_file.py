@@ -113,6 +113,7 @@ class ScoreTests(ResultsFileCase):
         k = res["headline"]["k"]
         self.assertIn(f"floor@{k}={res['floor']['gold'][str(k)]}", res["result_line"])
         self.assertIn("writer=unknown", res["result_line"])  # this set has no manifest
+        self.assertEqual(rc.check_result_line(res["result_line"]), [])
 
     def test_plain_ids_object_hits_and_text_hits_all_score(self):
         res = self.score(self.all_lines(q2=[{"id": self.gold["q2"]}], q3=[{"text": self.texts[40]}]))

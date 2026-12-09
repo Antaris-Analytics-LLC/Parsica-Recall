@@ -6,8 +6,9 @@ every chance and ceiling number comes from one implementation.
 
 Contents: version strings, the one normalizer, record ids and text hashes, the
 token-boundary phrase match, token overlap, the function-word list used by the
-key_edges rule, the severity and status vocabulary, the band schedule, and the
-G-aware chance model.
+key_edges rule, the word overlap between a question and its gold records, the
+severity and status vocabulary, the hard set, the band schedule, the G-aware
+chance model, and the check of a one-line result against the spec.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 # ---------------------------------------------------------------------------
 
 SPEC_VERSION = "recall/1.0"
-HARNESS_VERSION = "1.0.0b4"
+HARNESS_VERSION = "1.0.0b5"
 CURRENT_QSET = "v11"          # since October 22, 2026
 SEALED_SUFFIX = "-sealed"     # a split set's sealed half is named after its public half: v11 and v11-sealed
 
@@ -391,6 +392,32 @@ def query_variant(question: str, name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Word overlap between a question and its gold records (spec section 9)
+# ---------------------------------------------------------------------------
+
+# The mark the lint's overlap profile counts questions against. It gates nothing.
+OVERLAP_MARK = 0.5
+
+
+def question_overlap(question, gold_texts: Iterable) -> Dict[str, Optional[float]]:
+    """How much of a question's wording is already in the records that answer it: the
+    share of the question's distinct words that appear in its gold records, all of them
+    taken together. Words are the normalizer's tokens on both sides.
+
+    all_words counts every word, which is the measure of the lint rule
+    VOCAB_GAP_QUESTION_OVERLAP_TOO_HIGH. content_words leaves out STOPWORDS first, so
+    that "what", "did" and "the" neither raise the share nor lower it. Either is None
+    when the question has no word of that kind to count."""
+    gold: set = set()
+    for text in gold_texts:
+        gold.update(tokenize(text))
+    words = set(tokenize(question))
+    content = words - STOPWORDS
+    return {"all_words": len(words & gold) / len(words) if words else None,
+            "content_words": len(content & gold) / len(content) if content else None}
+
+
+# ---------------------------------------------------------------------------
 # Lint vocabulary: one enum, checked against the lint spec on every lint run
 # ---------------------------------------------------------------------------
 
@@ -421,6 +448,13 @@ MULTI_RECORD_CATEGORIES = VERSION_CATEGORIES + ALL_GOLD_CATEGORIES
 
 # Categories whose answer is, by design, not written verbatim in the gold record.
 NON_VERBATIM_CATEGORIES = ("vocabulary_gap", "implicit_preference")
+
+# The hard set (spec section 6): the three categories that give a lexical ranker the least
+# to go on. A paraphrase_recall or vocabulary_gap question is written in words its record
+# does not use, and a cross_session question scores only when every one of its gold records
+# is in the window. hard@k is the gold tier over these questions alone. The set is fixed
+# here by category, never chosen by what a run found hard.
+HARD_CATEGORIES = ("paraphrase_recall", "cross_session", "vocabulary_gap")
 
 # An optional field of a question. True says its answer is also found in records outside gold,
 # so the question is scored by record id alone: the lint notes the leak and holds nothing, and
@@ -565,3 +599,163 @@ def percentile(values: Sequence[float], q: float) -> Optional[float]:
     s = sorted(values)
     rank = max(1, math.ceil(q / 100.0 * len(s)))
     return s[min(rank, len(s)) - 1]
+
+
+# ---------------------------------------------------------------------------
+# The one-line result (spec section 6)
+# ---------------------------------------------------------------------------
+
+# track= on a result line. The harness writes "none" (file mode, until the distractor files
+# exist) and "live". The others are the spec's standard tracks, each with its own pool size.
+TRACK_SIZES = {"1k": 1000, "10k": 10000, "30k": 30000, "50k": 50000, "100k": 100000}
+RESULT_TRACKS = ("none", "live") + tuple(TRACK_SIZES)
+
+_LINE_NUMBER = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+_LINE_QSET = re.compile(r"[^\s@=]+@[0-9a-f]{8}")
+_LINE_WRITER = re.compile(r"unknown|[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+")
+_LINE_ADAPTER = re.compile(r"[^\s=]+@[^\s=@]+")
+
+
+def result_line_fields(line) -> Dict[str, str]:
+    """The field=value pairs of a one-line result, by name. Reads any line, complete or not;
+    check_result_line says whether it is one."""
+    return dict(part.split("=", 1) for part in str(line).split() if "=" in part)
+
+
+def check_result_line(line) -> List[str]:
+    """Every way a line falls short of the one-line result of spec section 6, one sentence
+    each; an empty list for a complete line.
+
+    It reads the line and nothing else: that every field is there, once, in the spec's
+    order; that each value has its field's form; that the band, the headline k and the
+    window are the ones the spec fixes for the pool size; and that the gold figures do not
+    fall as k grows and skill is not above gold. Whether the numbers are true is not
+    something a line can show. Only a run can."""
+    parts = str(line).split()
+    if not parts or parts[0] != SPEC_VERSION:
+        return [f"a result line starts with {SPEC_VERSION}"]
+    problems: List[str] = []
+    fields: Dict[str, str] = {}
+    order: List[str] = []
+    for part in parts[1:]:
+        key, sep, value = part.partition("=")
+        if not sep or not key or not value:
+            problems.append(f"{part!r} is not a field=value pair")
+        elif key in fields:
+            problems.append(f"{key}= appears twice")
+        else:
+            fields[key] = value
+            order.append(key)
+
+    # The pool size fixes the band, and the band fixes the headline k, the k set and the window.
+    n_text = fields.get("N")
+    known = bool(n_text) and n_text.isdigit()
+    if n_text is not None and not known and n_text != "unknown":
+        problems.append(f"N={n_text} is neither a pool size nor unknown")
+    band = band_for(int(n_text)) if known else band_unknown()
+    k, w, k_set = band["headline_k"], band["window"], band["k_set"]
+    if k is None:
+        scores = [f"gold@{kk}" for kk in k_set]
+        optional = set()
+        after = []
+    else:
+        others = [f"gold@{kk}" for kk in k_set if kk != k]
+        scores = [f"gold@{k}", f"skill@{k}", f"hard@{k}"] + others
+        optional = set(others)   # a k above the pool's ceiling is left off the line
+        after = [f"chance@{k}", f"floor@{k}", "ceiling5"]
+    spread_key = f"spread@{k if k is not None else w}"
+    optional |= {spread_key, "above_ceiling", "pool"}
+    expected = (["track", "band", "N"] + ([] if k is None else ["k"]) + ["window", "qset", "writer"] + scores
+                + [f"mrr@{w}", "version"] + after + ["adapter", "verified", spread_key, "above_ceiling", "pool",
+                                                    "standard"])
+
+    for key in expected:
+        if key not in fields and key not in optional:
+            problems.append(f"{key}= is missing")
+    for key in order:
+        if key not in expected:
+            why = (" (with N=unknown a line carries no k, skill, hard, chance, floor or ceiling)" if k is None
+                   else f" (N={n_text} is band {band['band']}: headline k={k}, window {w}, k set "
+                        f"{', '.join(str(x) for x in k_set)})")
+            problems.append(f"{key}= is not a field of this line" + why)
+    if [key for key in order if key in expected] != [key for key in expected if key in fields]:
+        problems.append("the fields are out of order; the spec fixes it: " + " ".join(expected))
+
+    def number(key: str, low: Optional[float] = None, high: Optional[float] = None, na: bool = False) -> Optional[float]:
+        value = fields.get(key)
+        if value is None or (na and value == "n/a"):
+            return None
+        if not _LINE_NUMBER.fullmatch(value):
+            problems.append(f"{key}={value} is not a number" + (" or n/a" if na else ""))
+            return None
+        x = float(value)
+        if (low is not None and x < low) or (high is not None and x > high):
+            problems.append(f"{key}={value} is out of range")
+            return None
+        return x
+
+    track = fields.get("track")
+    if track is not None and track not in RESULT_TRACKS:
+        problems.append(f"track={track} is not one of {', '.join(RESULT_TRACKS)}")
+    if known and track in TRACK_SIZES and int(n_text) != TRACK_SIZES[track]:
+        problems.append(f"track={track} has N={TRACK_SIZES[track]}, not N={n_text}")
+    if n_text == "unknown" and track not in (None, "live"):
+        problems.append("only a live result can have N=unknown")
+    if "band" in fields and fields["band"] != band["band"]:
+        problems.append(f"band={fields['band']} is not the band for N={n_text} ({band['band']})")
+    if k is not None and "k" in fields and fields["k"] != str(k):
+        problems.append(f"k={fields['k']} is not the headline k for N={n_text} ({k})")
+    if "window" in fields and fields["window"] != str(w):
+        problems.append(f"window={fields['window']} is not the window for N={n_text} ({w})")
+    if "qset" in fields and not _LINE_QSET.fullmatch(fields["qset"]):
+        problems.append(f"qset={fields['qset']} is not name@ and the first 8 hex digits of the questions' SHA-256")
+    if "writer" in fields and not _LINE_WRITER.fullmatch(fields["writer"]):
+        problems.append(f"writer={fields['writer']} is neither provider/model nor unknown")
+
+    last = None
+    for kk in k_set:
+        gold = number(f"gold@{kk}", 0, 100)
+        if gold is not None:
+            if last is not None and gold < last[1]:
+                problems.append(f"gold@{kk}={fields[f'gold@{kk}']} is below gold@{last[0]}={fields[f'gold@{last[0]}']}")
+            last = (kk, gold)
+    if k is not None:
+        gold, skill = number(f"gold@{k}", 0, 100), number(f"skill@{k}", None, 100)
+        if gold is not None and skill is not None and skill > gold + 0.005:
+            problems.append(f"skill@{k}={fields[f'skill@{k}']} is above gold@{k}={fields[f'gold@{k}']}")
+        number(f"hard@{k}", 0, 100, na=True)
+        number(f"chance@{k}", 0, 100)
+        number(f"floor@{k}", 0, 100, na=True)
+        floor = fields.get(f"floor@{k}")
+        if floor is not None and track is not None and (floor == "n/a") != (track == "live"):
+            problems.append(f"floor@{k}={floor}: the floor is n/a on a live result and a number on every other")
+        if "ceiling5" in fields and not (fields["ceiling5"].isdigit() and int(fields["ceiling5"]) >= 1):
+            problems.append(f"ceiling5={fields['ceiling5']} is not a whole number of records")
+    number(f"mrr@{w}", 0, 1)
+    number("version", 0, 100, na=True)
+    if "adapter" in fields and not _LINE_ADAPTER.fullmatch(fields["adapter"]):
+        problems.append(f"adapter={fields['adapter']} is not name@version")
+    verified = fields.get("verified")
+    if verified is not None and verified not in ("yes", "no", "unstable"):
+        problems.append(f"verified={verified} is not yes, no or unstable")
+    number(spread_key, 0, 100)
+    if verified == "unstable" and spread_key not in fields:
+        problems.append(f"verified=unstable needs {spread_key}=")
+    if verified == "yes" and spread_key in fields:
+        problems.append(f"{spread_key}= belongs to a run whose two passes differed, not to verified=yes")
+    if "above_ceiling" in fields and fields["above_ceiling"] != f"k{k}":
+        problems.append(f"above_ceiling={fields['above_ceiling']} does not name the headline k (k{k})")
+    pool = fields.get("pool")
+    if pool is not None:
+        if pool not in ("unknown", "changed"):
+            problems.append(f"pool={pool} is not unknown or changed")
+        if track not in (None, "live"):
+            problems.append("pool= belongs to a live result")
+    if (pool == "unknown") != (n_text == "unknown") and n_text is not None:
+        problems.append("N=unknown and pool=unknown go together")
+    standard = fields.get("standard")
+    if standard is not None and standard not in ("yes", "no"):
+        problems.append(f"standard={standard} is not yes or no")
+    if standard == "yes" and (verified != "yes" or track not in TRACK_SIZES):
+        problems.append("standard=yes needs a standard track and verified=yes")
+    return problems

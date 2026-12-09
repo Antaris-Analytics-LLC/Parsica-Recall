@@ -1,6 +1,6 @@
 {
   "spec_name": "Parsica Recall Question Lint Spec",
-  "spec_version": "v10-lint-spec-3",
+  "spec_version": "v10-lint-spec-4",
   "recall_spec": "recall/1.0",
   "purpose": [
     "Reject low-specificity questions and answer keys before a set is used.",
@@ -96,7 +96,8 @@
       "a", "an", "is", "are", "was", "were", "do", "does", "did", "after", "before", "one",
       "someone", "users", "user", "thinking", "if", "for", "from", "as"
     ],
-    "distractor_ks_tolerance": 0.1
+    "distractor_ks_tolerance": 0.1,
+    "overlap_mark": 0.5
   },
   "rules": [
     {"id": "SCHEMA_REQUIRED_FIELDS", "severity": "error", "match": {"type": "required_fields"},
@@ -210,6 +211,7 @@
     "min_length": "A key under min_answer_chars after normalization passes when its answer_type is whitelisted, when it is all digits (short_answer_numeric_regex), or when it is a time of day such as 9pm (short_answer_time_regex; spec 3, October 21, 2026).",
     "implicit_explicitness": "Fires when most of the answer's words are in the gold record and the gold record states a preference outright (one of stated_preference_terms). The preferred thing's own name, in a record that shows the preference without stating it, is a fine answer (spec 3, October 21, 2026).",
     "abstention": "Abstention items carry no gold ids and are exempt from the answer-key rules; retrieval mode scores them only from adapter scores.",
-    "secrets_pii": "Shapes written fresh for Recall: provider key prefixes, private-key blocks, JWTs, credentials in connection strings, long high-entropy tokens; emails, phone numbers, street addresses, US SSNs, UK NI numbers and Luhn-valid card numbers."
+    "secrets_pii": "Shapes written fresh for Recall: provider key prefixes, private-key blocks, JWTs, credentials in connection strings, long high-entropy tokens; emails, phone numbers, street addresses, US SSNs, UK NI numbers and Luhn-valid card numbers.",
+    "overlap": "The report's overlap block measures, for every answerable question, the share of its distinct words that also appear in its gold records, with and without recall_common.STOPWORDS, for the set and for each category, and counts the questions above overlap_mark. Each item carries its own two shares. It is a measurement: no rule and no gate reads it, and overlap_mark holds no question back (spec 4, December 9, 2026)."
   }
 }

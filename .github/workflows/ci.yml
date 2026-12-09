@@ -1,11 +1,15 @@
 # Parsica Recall CI.
 #
 # On every pull request and every push to main:
-#   test:    the unit tests on Python 3.11, 3.12 and 3.13, then the oracle on the current
-#            question set, run twice. The job fails unless the oracle scores gold@5 = 100.0
-#            and the two runs are byte-identical (verified=yes).
-#   package: the package is built, its contents are checked against tools/dist_files.txt,
-#            and the wheel is installed into a clean environment and run from an empty folder.
+#   test:      the unit tests on Python 3.11, 3.12 and 3.13, then the oracle on the current
+#              question set, run twice. The job fails unless the oracle scores gold@5 = 100.0
+#              and the two runs are byte-identical (verified=yes). The unit tests hold every
+#              result line in the repository to spec section 6.
+#   reference: the oracle and plain BM25 on the current question set, run twice each. The
+#              job fails unless their result lines and every score are the ones committed in
+#              the set's reference.json.
+#   package:   the package is built, its contents are checked against tools/dist_files.txt,
+#              and the wheel is installed into a clean environment and run from an empty folder.
 #
 # Standard library only. Nothing here needs a secret.
 
@@ -46,6 +50,17 @@ jobs:
           assert fields["verified"] == "yes", f"oracle verified={fields['verified']}, expected yes"
           print("oracle: gold@5 == 100.0 and verified=yes")
           PY
+
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The oracle and plain BM25 give the lines and scores committed in reference.json
+        run: python -m parsica_recall reference --check data/v11
 
   package:
     runs-on: ubuntu-latest
